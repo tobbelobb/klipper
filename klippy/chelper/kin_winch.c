@@ -7,6 +7,7 @@
 
 #include "hangprinter_homing.h"
 #include "line_transforms.h"
+#include "drum_transform.h"
 #include "axis_prediction.h"
 #include <limits.h> // INT_MAX
 #include <math.h>   // sqrt, fabs, fmax, fmin
@@ -72,13 +73,8 @@ struct winch_flex {
     double distances_origin[WINCH_MAX_ANCHORS];
     int mechanical_advantage[WINCH_MAX_ANCHORS];
     int lines_per_axis[WINCH_MAX_ANCHORS];
-    double spool_radius[WINCH_MAX_ANCHORS];
-    double spool_radius_sq[WINCH_MAX_ANCHORS];
-    double k0[WINCH_MAX_ANCHORS];
-    double k2[WINCH_MAX_ANCHORS];
-    double steps_per_mm[WINCH_MAX_ANCHORS];
+    hp_drum drum[WINCH_MAX_ANCHORS];
     double inv_steps_per_mm[WINCH_MAX_ANCHORS];
-    int use_constant_spool_model[WINCH_MAX_ANCHORS];
     // Swivel pulley at each anchor: wheel radius (0 is a pinhole) and the unit
     // direction the line travels as it enters. Anchors are then the entry points.
     double pulley_radius[WINCH_MAX_ANCHORS];
@@ -275,11 +271,11 @@ axis_omr(const struct winch_flex *wf, int idx, double tension_n, int is_strand)
         return 0.;
     if (is_strand)
         return hp_spool_one_minus_rho_strand(
-            tension_n, wf->spool_radius[idx], wf->spool_flattening,
+            tension_n, wf->drum[idx].radius_mm, wf->spool_flattening,
             wf->strained_spool_storage, wf->spring_constant);
     return hp_spool_axis_omr(
         tension_n, (double)wf->mechanical_advantage[idx],
-        (double)wf->lines_per_axis[idx], wf->spool_radius[idx],
+        (double)wf->lines_per_axis[idx], wf->drum[idx].radius_mm,
         wf->spool_flattening, wf->strained_spool_storage, wf->spring_constant);
 }
 
@@ -308,7 +304,7 @@ axis_correction(const struct winch_flex *wf, int axis, double distance,
 {
     hp_span_model span = span_model(wf, axis);
     hp_winding_model winding = {
-        wf->spool_radius[axis], wf->spool_flattening, wf->strained_spool_storage,
+        wf->drum[axis].radius_mm, wf->spool_flattening, wf->strained_spool_storage,
         is_spool_history_tracked(wf)
     };
     hp_axis_prediction result;
@@ -462,18 +458,12 @@ relative_payout_to_motor_position(struct winch_flex *wf, int idx, double line_po
 {
     if (!wf || idx < 0 || idx >= wf->num_anchors)
         return line_pos;
-    if (wf->use_constant_spool_model[idx])
+    const hp_drum *drum = &wf->drum[idx];
+    if (drum->k2 == 0. || wf->inv_steps_per_mm[idx] <= 0.)
         return line_pos;
-    double inv_spmm = wf->inv_steps_per_mm[idx];
-    double k2 = wf->k2[idx];
-    if (inv_spmm <= 0. || fabs(k2) <= 1e-16)
-        return line_pos;
-    double radicand = wf->spool_radius_sq[idx] + line_pos * k2;
-    if (radicand < 0.)
-        return -wf->k0[idx] * wf->spool_radius[idx] * inv_spmm;
-    double motor_steps = line_pos * (wf->k0[idx] * k2)
-        / (sqrt(radicand) + wf->spool_radius[idx]);
-    return motor_steps * inv_spmm;
+    // Klipper stepper positions are in mm at the nominal rotation distance.
+    return hp_drum_motor(drum, line_pos, HP_DRUM_CLAMP)
+        * wf->inv_steps_per_mm[idx];
 }
 
 static inline double
@@ -481,16 +471,10 @@ motor_position_to_relative_payout(struct winch_flex *wf, int idx, double motor_p
 {
     if (!wf || idx < 0 || idx >= wf->num_anchors)
         return motor_pos;
-    if (wf->use_constant_spool_model[idx])
+    const hp_drum *drum = &wf->drum[idx];
+    if (drum->units_per_mm <= 0. || fabs(drum->k0) <= 1e-16)
         return motor_pos;
-    double spmm = wf->steps_per_mm[idx];
-    double k2 = wf->k2[idx];
-    double k0 = wf->k0[idx];
-    if (spmm <= 0. || fabs(k0) <= 1e-16 || fabs(k2) <= 1e-16)
-        return motor_pos;
-    double motor_steps = motor_pos * spmm;
-    double delta_radius = motor_steps / k0;
-    return delta_radius * (2. * wf->spool_radius[idx] + delta_radius) / k2;
+    return hp_drum_payout(drum, motor_pos * drum->units_per_mm);
 }
 
 // ---- Forward transform (motor positions -> Cartesian) ----
@@ -707,7 +691,7 @@ recalc_origin_geometry(struct winch_flex *wf)
     if (num <= 0)
         return;
 
-    struct coord origin = {0., 0., 0.}, exit;
+    struct coord origin = {0}, exit;
     for (int i = 0; i < num; ++i) {
         wf->distances_origin[i] = line_length(wf, i, &origin, &exit);
         wf->home_flex[i] = line_stretch(wf, i, wf->distances_origin[i],
@@ -1357,13 +1341,8 @@ winch_flex_set_effector_reeving_lengths(struct winch_flex *wf,
 static void
 set_default_spool_params(struct winch_flex *wf, int idx)
 {
-    wf->spool_radius[idx] = 0.;
-    wf->spool_radius_sq[idx] = 0.;
-    wf->k0[idx] = 0.;
-    wf->k2[idx] = 0.;
-    wf->steps_per_mm[idx] = 1.;
+    wf->drum[idx] = (hp_drum){ .units_per_mm = 1. };
     wf->inv_steps_per_mm[idx] = 1.;
-    wf->use_constant_spool_model[idx] = 1;
 }
 
 void __visible
@@ -1378,18 +1357,20 @@ winch_flex_set_spool_params(struct winch_flex *wf, int index,
         ma = 1.;
     double steps_per_mm = rotation_distance > 0.
         ? steps_per_rotation / rotation_distance : 0.;
-    wf->steps_per_mm[index] = steps_per_mm;
     wf->inv_steps_per_mm[index] = steps_per_mm > 0. ? 1. / steps_per_mm : 0.;
 
     const double two_pi = 2.0 * M_PI;
     double r0 = rotation_distance > 0. ? (rotation_distance * ma) / two_pi : 0.;
-    wf->spool_radius[index] = r0;
-    wf->spool_radius_sq[index] = r0 * r0;
-
-    double k2 = -wf->buildup_factor * ma;
-    wf->k2[index] = k2;
-    wf->k0[index] = 0.;
-    wf->use_constant_spool_model[index] = 1;
+    hp_drum *drum = &wf->drum[index];
+    if (steps_per_mm > 0. && r0 > 0.) {
+        // One wound line per drum. Retain the exact stepper scale used by
+        // the MCU rather than rounding it through the nominal radius twice.
+        *drum = hp_drum_model(r0, steps_per_mm * r0, ma, 1.,
+                              wf->buildup_factor, 1e-12);
+        drum->units_per_mm = steps_per_mm;
+    } else {
+        *drum = (hp_drum){ .radius_mm = r0 };
+    }
     double omr0 = axis_omr(wf, index, wf->initial_storage_tension[index], 0);
     wf->omr_init[index] = isfinite(omr0) ? hp_spool_clamp_omr(omr0) : 0.;
     wf->physics_state.spool[index].omr_init = wf->omr_init[index];
@@ -1423,11 +1404,6 @@ winch_flex_set_spool_params(struct winch_flex *wf, int index,
         && wf->timeline_base_state.spool[index].rest_mm == 0.) {
         hp_spool_axis_init(&wf->timeline_base_state.spool[index], wf->omr_init[index], active);
     }
-    if (fabs(k2) <= 1e-12 || steps_per_mm <= 0.)
-        return;
-    double steps_per_unit_times_r = steps_per_mm * r0;
-    wf->k0[index] = 2.0 * steps_per_unit_times_r / k2;
-    wf->use_constant_spool_model[index] = 0;
 }
 
 void __visible

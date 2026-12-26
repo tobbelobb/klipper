@@ -1,3 +1,22 @@
+## Running the winch tests
+
+Run `ai_docs/test.sh` in the Klipper Python environment to check the
+installed winch solver, including the 5 mm geared encoder examples. Set
+`PYTHON` to select another interpreter. No other checkout is required.
+
+The [Forward development harness](https://github.com/tobbelobb/hp-sim5/tree/main/hp_kinematics/dev/forward)
+owns the optional multi-solver comparison. From an hp-sim5 development
+checkout with this Klipper revision, use
+`hp_kinematics/dev/forward/test.sh --compare --klipper`. The harness
+calls the shipped winch C helper and passes the same samples to each solver.
+It accounts for gearing, reeving and the drum radius at each reading.
+
+These JSONL files and design notes are historical inputs. Earlier comparisons
+labelled motor-angle offsets for a direct-drive 75 mm drum as range errors.
+On the geared HP5 sample, an offset labelled 5 mm gave about 0.1 to 0.2 mm
+of effective payout at the origin. Do not use the historical labels as
+evidence of tolerance to 5 mm of noise.
+
 ## Synthetic Dataset Usage
 
 Paths:
