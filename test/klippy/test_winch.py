@@ -1070,6 +1070,26 @@ class WinchFlexHelperTests(unittest.TestCase):
             self.assertGreaterEqual(abs(right[i] - nominal[i]), 0.0)
             self.assertGreaterEqual(abs(left[i] - right[i]), 0.0)
 
+    def test_five_mm_range_changes_on_geared_drums(self):
+        # Motor angles for the historical HP5 comparison setup, 75 mm
+        # radius at zero. Each pair spans 5 mm of signed effector travel.
+        reeving = [2, 2, 2, 2, 4]
+        angles = [(0., 97.40468684948787, 5.),
+                  (1234.5, 1137.0518275729808, -5.),
+                  (5000., 5097.596198059276, 5.),
+                  (-5000., -5097.21022439904, -5.),
+                  (2000., 2194.966134559671, 5.)]
+        gear = 255. / 20.
+        helper = self.build_helper(FIVE_ANCHORS_DEFAULT, buildup_factor=.043003,
+                                   mechanical_advantage=reeving)
+        for i, (start, end, error) in enumerate(angles):
+            rotation = 2. * math.pi * 75. / reeving[i]
+            helper.set_spool_params(i, rotation, 3200. * gear)
+            scale = rotation / (360. * gear)
+            delta = (helper.motor_to_line_pos(i, end * scale)
+                     - helper.motor_to_line_pos(i, start * scale))
+            self.assertAlmostEqual(delta, error, places=10)
+
     def test_buildup_model_matches_closed_form_with_gearing(self):
         buildup = 0.6366197723675814
         rotation_distance = 246.20
