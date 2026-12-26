@@ -26,7 +26,10 @@ SOURCE_FILES = [
 DEST_LIB = "c_helper.so"
 OTHER_FILES = [
     'list.h', 'serialqueue.h', 'stepcompress.h', 'steppersync.h',
-    'itersolve.h', 'pyhelper.h', 'trapq.h', 'pollreactor.h', 'msgblock.h', 'forward_workspace.h', 'hangprinter_homing.h', 'swivel_pulley.h', 'line_transforms.h', 'equilibrium.h', 'axis_prediction.h', 'sheave_route.h', 'spool_history.h', 'physics_state.h'
+    'itersolve.h', 'pyhelper.h', 'trapq.h', 'pollreactor.h', 'msgblock.h', 'forward_workspace.h',
+    'forward_solver.h', 'line_geometry.h', 'hangprinter_homing.h',
+    'swivel_pulley.h', 'line_transforms.h', 'equilibrium.h',
+    'axis_prediction.h', 'sheave_route.h', 'spool_history.h', 'physics_state.h'
 ]
 
 defs_stepcompress = """
