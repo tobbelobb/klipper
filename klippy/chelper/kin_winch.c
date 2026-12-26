@@ -5,9 +5,7 @@
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
-#include "forward_workspace.h"
 #include "hangprinter_homing.h"
-#include "swivel_pulley.h"
 #include "line_transforms.h"
 #include "axis_prediction.h"
 #include <limits.h> // INT_MAX
@@ -32,6 +30,8 @@ extern int input_shaper_calc_coord(struct stepper_kinematics *sk,
 // Three force rows, plus three moment rows when attachments are configured
 #define HP_EQ_MAX_AXES WINCH_MAX_ANCHORS
 #include "equilibrium.h"
+#define HP_FORWARD_MAX_AXES WINCH_MAX_ANCHORS
+#include "forward_solver.h"
 #define EPSILON 1e-9
 #define G_ACCEL 9.81
 // LAMBDA is Tikhonov regularization weight in both the Tikhonov and the QP solver.
@@ -130,60 +130,20 @@ hypot3(double dx, double dy, double dz)
     return sqrt(dx*dx + dy*dy + dz*dz);
 }
 
-static int
-invert3x3(const double M[3][3], double Minv[3][3])
+static hp_line_geometry
+line_geometry(const struct winch_flex *wf, int index)
 {
-    double a = M[0][0], b = M[0][1], c = M[0][2];
-    double d = M[1][0], e = M[1][1], f = M[1][2];
-    double g = M[2][0], h = M[2][1], i = M[2][2];
-
-    double A =  (e * i - f * h);
-    double B = -(d * i - f * g);
-    double C =  (d * h - e * g);
-    double D = -(b * i - c * h);
-    double E =  (a * i - c * g);
-    double F = -(a * h - b * g);
-    double G =  (b * f - c * e);
-    double H = -(a * f - c * d);
-    double I =  (a * e - b * d);
-
-    double det = a * A + b * B + c * C;
-    if (fabs(det) < EPSILON)
-        return 0;
-    double invdet = 1. / det;
-
-    Minv[0][0] = A * invdet;
-    Minv[0][1] = D * invdet;
-    Minv[0][2] = G * invdet;
-    Minv[1][0] = B * invdet;
-    Minv[1][1] = E * invdet;
-    Minv[1][2] = H * invdet;
-    Minv[2][0] = C * invdet;
-    Minv[2][1] = F * invdet;
-    Minv[2][2] = I * invdet;
-    return 1;
+    return (hp_line_geometry) {
+        wf->anchors[index].axis, wf->swivel_axis[index].axis, wf->pulley_radius[index]
+    };
 }
 
-// Line length from the anchor (a swivel pulley's entry point) to pos, and
-// where the line leaves the anchor towards it
 static double
 line_length(const struct winch_flex *wf, int i, const struct coord *pos,
             struct coord *exit)
 {
-    const struct coord *a = &wf->anchors[i];
-    if (!(wf->pulley_radius[i] > 0.)) {
-        *exit = *a;
-        return hypot3(a->x - pos->x, a->y - pos->y, a->z - pos->z);
-    }
-    double entry[3] = {a->x, a->y, a->z};
-    double axis[3] = {wf->swivel_axis[i].x, wf->swivel_axis[i].y,
-                      wf->swivel_axis[i].z};
-    double p[3] = {pos->x, pos->y, pos->z}, out[3];
-    double length = hp_swivel_length(entry, axis, wf->pulley_radius[i], p, out);
-    exit->x = out[0];
-    exit->y = out[1];
-    exit->z = out[2];
-    return length;
+    hp_line_geometry line = line_geometry(wf, i);
+    return hp_routed_length(&line, pos->axis, exit->axis);
 }
 
 static int
@@ -534,272 +494,19 @@ motor_position_to_relative_payout(struct winch_flex *wf, int idx, double motor_p
 }
 
 // ---- Forward transform (motor positions -> Cartesian) ----
-static inline double
-vec_norm3(const double v[3])
-{
-    return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-}
-
-static double
-residuals_and_derivatives(struct winch_flex *wf, const double *line_pos, int N,
-                          const struct coord *pos, double *residuals,
-                          double *jac, double *hess, const hp_sheave_route *routes,
-                          const hp_physics_state *state)
-{
-    const double impact_step = 1e-3;
-    double base_flex[WINCH_MAX_ANCHORS];
-    double impact_plus[3][WINCH_MAX_ANCHORS];
-    double impact_minus[3][WINCH_MAX_ANCHORS];
-    memset(base_flex, 0, sizeof(base_flex));
-    memset(impact_plus, 0, sizeof(impact_plus));
-    memset(impact_minus, 0, sizeof(impact_minus));
-
-    if (wf && wf->enabled) {
-        double distances[WINCH_MAX_ANCHORS];
-        evaluate_payout_with_state(wf, pos->x, pos->y, pos->z, distances, base_flex, routes, state, NULL, NULL);
-        for (int axis = 0; axis < 3; ++axis) {
-            struct coord shifted = *pos;
-            if (axis == 0)
-                shifted.x += impact_step;
-            else if (axis == 1)
-                shifted.y += impact_step;
-            else
-                shifted.z += impact_step;
-            evaluate_payout_with_state(wf, shifted.x, shifted.y, shifted.z,
-                         distances, impact_plus[axis], routes, state, NULL, NULL);
-            if (axis == 0)
-                shifted.x = pos->x - impact_step;
-            else if (axis == 1)
-                shifted.y = pos->y - impact_step;
-            else
-                shifted.z = pos->z - impact_step;
-            evaluate_payout_with_state(wf, shifted.x, shifted.y, shifted.z,
-                         distances, impact_minus[axis], routes, state, NULL, NULL);
-        }
-    }
-
-    double cost = 0.;
-    for (int i = 0; i < N; ++i) {
-        // Lengths grow along the free span, from where the line leaves its anchor
-        struct coord exit;
-        double length = line_length(wf, i, pos, &exit);
-        double dx = pos->x - exit.x;
-        double dy = pos->y - exit.y;
-        double dz = pos->z - exit.z;
-        double dist = hypot3(dx, dy, dz);
-        if (dist < EPSILON)
-            dist = EPSILON;
-        double inv_len = 1. / dist;
-        double inv_len3 = inv_len * inv_len * inv_len;
-
-        double flex = base_flex[i];
-        double found_line_pos = hp_relative_payout(length, wf->distances_origin[i], flex);
-        double res = found_line_pos - line_pos[i];
-        if (residuals)
-            residuals[i] = res;
-
-        double impact_deriv_x = (impact_plus[0][i] - impact_minus[0][i])
-            / (2. * impact_step);
-        double impact_deriv_y = (impact_plus[1][i] - impact_minus[1][i])
-            / (2. * impact_step);
-        double impact_deriv_z = (impact_plus[2][i] - impact_minus[2][i])
-            / (2. * impact_step);
-
-        if (jac) {
-            jac[i * 3 + 0] = dx * inv_len + impact_deriv_x;
-            jac[i * 3 + 1] = dy * inv_len + impact_deriv_y;
-            jac[i * 3 + 2] = dz * inv_len + impact_deriv_z;
-        }
-
-        if (hess) {
-            double *hrow = hess + i * 9;
-            double d[3] = {dx, dy, dz}, n[3] = {0., 0., 0.}, turn = 0.;
-            // The exit turns with a swivel pulley's fork (see hp_swivel_turn)
-            if (wf->pulley_radius[i] > 0.) {
-                const struct coord *a = &wf->anchors[i];
-                double entry[3] = {a->x, a->y, a->z};
-                double axis[3] = {wf->swivel_axis[i].x, wf->swivel_axis[i].y,
-                                  wf->swivel_axis[i].z};
-                double p[3] = {pos->x, pos->y, pos->z};
-                double e[3] = {exit.x, exit.y, exit.z};
-                turn = hp_swivel_turn(entry, axis, wf->pulley_radius[i], p, e, n)
-                    * inv_len;
-            }
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c)
-                    hrow[r * 3 + c] = (r == c ? inv_len : 0.)
-                        - d[r] * d[c] * inv_len3 - turn * n[r] * n[c];
-        }
-
-        cost += 0.5 * res * res;
-    }
-    return cost;
-}
+struct winch_forward_snapshot {
+    struct winch_flex *wf;
+    const hp_sheave_route *routes;
+    const hp_physics_state *state;
+};
 
 static void
-accumulate_normals(const double *jac, const double *residuals, int N,
-                   double JTJ[3][3], double grad[3])
+forward_corrections(const void *context, const double pos[3], double *out)
 {
-    grad[0] = grad[1] = grad[2] = 0.;
-    JTJ[0][0] = JTJ[0][1] = JTJ[0][2] = 0.;
-    JTJ[1][0] = JTJ[1][1] = JTJ[1][2] = 0.;
-    JTJ[2][0] = JTJ[2][1] = JTJ[2][2] = 0.;
-    for (int i = 0; i < N; ++i) {
-        double jx = jac[i * 3 + 0];
-        double jy = jac[i * 3 + 1];
-        double jz = jac[i * 3 + 2];
-        double r = residuals[i];
-        grad[0] += jx * r;
-        grad[1] += jy * r;
-        grad[2] += jz * r;
-        JTJ[0][0] += jx * jx;
-        JTJ[0][1] += jx * jy;
-        JTJ[0][2] += jx * jz;
-        JTJ[1][0] += jy * jx;
-        JTJ[1][1] += jy * jy;
-        JTJ[1][2] += jy * jz;
-        JTJ[2][0] += jz * jx;
-        JTJ[2][1] += jz * jy;
-        JTJ[2][2] += jz * jz;
-    }
-}
-
-static int
-solve_normal_system(double JTJ[3][3], const double rhs[3], double delta[3])
-{
-    double JTJ_inv[3][3];
-    if (!invert3x3((const double (*)[3])JTJ, JTJ_inv))
-        return 0;
-    delta[0] = JTJ_inv[0][0] * rhs[0] + JTJ_inv[0][1] * rhs[1] + JTJ_inv[0][2] * rhs[2];
-    delta[1] = JTJ_inv[1][0] * rhs[0] + JTJ_inv[1][1] * rhs[1] + JTJ_inv[1][2] * rhs[2];
-    delta[2] = JTJ_inv[2][0] * rhs[0] + JTJ_inv[2][1] * rhs[1] + JTJ_inv[2][2] * rhs[2];
-    return 1;
-}
-
-static int
-solve_hybrid_halley(struct winch_flex *wf, const double *line_pos, int N,
-                    struct coord *pos, double eta, double tol,
-                    int halley_iters, int max_iters,
-                    double *cost_out, int *iters_out, const hp_sheave_route *routes,
-                    const hp_physics_state *state)
-{
-    int iter_count = 0;
-    int converged = 0;
-    double cost = 0.;
-    double residuals[WINCH_MAX_ANCHORS];
-    double jac[WINCH_MAX_ANCHORS * 3];
-    double hess[WINCH_MAX_ANCHORS * 9];
-    int hi_limit = halley_iters < max_iters ? halley_iters : max_iters;
-
-    double anchors[WINCH_MAX_ANCHORS][3], ranges[WINCH_MAX_ANCHORS];
-    for (int i=0;i<N;++i) {
-        anchors[i][0]=wf->anchors[i].x; anchors[i][1]=wf->anchors[i].y; anchors[i][2]=wf->anchors[i].z;
-        // Seed swivel pulleys as pinholes at their entry points
-        ranges[i]=hypot3(anchors[i][0],anchors[i][1],anchors[i][2])+line_pos[i];
-    }
-    double candidates[3][3], normal[3]; int planar=0;
-    int candidate_count=hp_range_candidates(anchors,ranges,N,candidates,normal,&planar);
-    double initial[3]={pos->x,pos->y,pos->z};
-    cost=hp_forward_allowed(anchors,N,wf->anchor_mode,normal,planar,initial)
-        ? residuals_and_derivatives(wf,line_pos,N,pos,residuals,jac,NULL, routes, state) : INFINITY;
-    for (int i=0;i<candidate_count;++i) {
-        if (!hp_forward_allowed(anchors,N,wf->anchor_mode,normal,planar,candidates[i])) continue;
-        struct coord trial={candidates[i][0],candidates[i][1],candidates[i][2]};
-        double trial_cost=residuals_and_derivatives(wf,line_pos,N,&trial,residuals,jac,NULL, routes, state);
-        if (trial_cost<cost) { cost=trial_cost;*pos=trial; }
-    }
-    if (!candidate_count || !isfinite(cost)) {
-        if (cost_out) *cost_out=INFINITY;
-        if (iters_out) *iters_out=0;
-        return 0;
-    }
-
-    for (int iter = 0; iter < hi_limit; ++iter) {
-        cost = residuals_and_derivatives(wf, line_pos, N, pos,
-                                         residuals, jac, hess, routes, state);
-        double JTJ[3][3], grad[3];
-        accumulate_normals(jac, residuals, N, JTJ, grad);
-        JTJ[0][0] += eta;
-        JTJ[1][1] += eta;
-        JTJ[2][2] += eta;
-        double rhs1[3] = { -grad[0], -grad[1], -grad[2] };
-        double delta_lm[3];
-        if (!solve_normal_system(JTJ, rhs1, delta_lm))
-            break;
-
-        double Hbar[WINCH_MAX_ANCHORS][3];
-        for (int i = 0; i < N; ++i) {
-            double *hrow = hess + i * 9;
-            Hbar[i][0] = delta_lm[0] * hrow[0] + delta_lm[1] * hrow[3] + delta_lm[2] * hrow[6];
-            Hbar[i][1] = delta_lm[0] * hrow[1] + delta_lm[1] * hrow[4] + delta_lm[2] * hrow[7];
-            Hbar[i][2] = delta_lm[0] * hrow[2] + delta_lm[1] * hrow[5] + delta_lm[2] * hrow[8];
-        }
-
-        double jbar[WINCH_MAX_ANCHORS * 3];
-        for (int i = 0; i < N; ++i) {
-            jbar[i * 3 + 0] = jac[i * 3 + 0] + 0.5 * Hbar[i][0];
-            jbar[i * 3 + 1] = jac[i * 3 + 1] + 0.5 * Hbar[i][1];
-            jbar[i * 3 + 2] = jac[i * 3 + 2] + 0.5 * Hbar[i][2];
-        }
-
-        double JTJ2[3][3], grad2[3];
-        accumulate_normals(jbar, residuals, N, JTJ2, grad2);
-        JTJ2[0][0] += eta;
-        JTJ2[1][1] += eta;
-        JTJ2[2][2] += eta;
-        double rhs2[3] = { -grad2[0], -grad2[1], -grad2[2] };
-        double delta[3];
-        if (!solve_normal_system(JTJ2, rhs2, delta))
-            break;
-        pos->x += delta[0];
-        pos->y += delta[1];
-        pos->z += delta[2];
-        double position[3]={pos->x,pos->y,pos->z};
-        hp_reflect_above(anchors[0],normal,planar,position);
-        pos->x=position[0];pos->y=position[1];pos->z=position[2];
-        iter_count = iter + 1;
-        if (vec_norm3(delta) < tol) {
-            converged = 1;
-            break;
-        }
-    }
-
-    for (int iter = halley_iters; iter < max_iters && !converged; ++iter) {
-        cost = residuals_and_derivatives(wf, line_pos, N, pos,
-                                         residuals, jac, NULL, routes, state);
-        double JTJ[3][3], grad[3];
-        accumulate_normals(jac, residuals, N, JTJ, grad);
-        JTJ[0][0] += eta;
-        JTJ[1][1] += eta;
-        JTJ[2][2] += eta;
-        double rhs[3] = { -grad[0], -grad[1], -grad[2] };
-        double delta[3];
-        if (!solve_normal_system(JTJ, rhs, delta))
-            break;
-        pos->x += delta[0];
-        pos->y += delta[1];
-        pos->z += delta[2];
-        double position[3]={pos->x,pos->y,pos->z};
-        hp_reflect_above(anchors[0],normal,planar,position);
-        pos->x=position[0];pos->y=position[1];pos->z=position[2];
-        iter_count = iter + 1;
-        if (vec_norm3(delta) < tol) {
-            converged = 1;
-            break;
-        }
-    }
-
-    double residuals_final[WINCH_MAX_ANCHORS];
-    double jac_tmp[WINCH_MAX_ANCHORS * 3];
-    cost = residuals_and_derivatives(wf, line_pos, N, pos,
-                                     residuals_final, jac_tmp, NULL, routes, state);
-    if (iters_out)
-        *iters_out = iter_count;
-    if (cost_out)
-        *cost_out = cost;
-    double final_position[3]={pos->x,pos->y,pos->z};
-    if (!hp_forward_allowed(anchors,N,wf->anchor_mode,normal,planar,final_position)) converged=0;
-    return converged;
+    const struct winch_forward_snapshot *frozen = context;
+    double distances[WINCH_MAX_ANCHORS];
+    evaluate_payout_with_state(frozen->wf, pos[0], pos[1], pos[2],
+        distances, out, frozen->routes, frozen->state, NULL, NULL);
 }
 
 int __visible
@@ -820,31 +527,30 @@ winch_forward_solve_at_state(struct winch_flex *wf, const double *motor_pos,
         halley_iters = 0;
     if (max_iters < 0)
         max_iters = 0;
-    double line_pos[WINCH_MAX_ANCHORS];
-    for (int i = 0; i < N; ++i)
-        line_pos[i] = motor_position_to_relative_payout(wf, i, motor_pos[i]);
-
-    struct coord pos;
-    pos.x = initial_guess ? initial_guess[0] : 0.;
-    pos.y = initial_guess ? initial_guess[1] : 0.;
-    pos.z = initial_guess ? initial_guess[2] : 0.;
-
-    double cost = 0.;
-    int iters = 0;
-    const hp_physics_state *st = use_checkpoint ? &wf->checkpoint_state : &wf->physics_state;
-    int ok = solve_hybrid_halley(wf, line_pos, N, &pos, eta, tol,
-                                 halley_iters, max_iters, &cost, &iters, routes, st);
-    out_pos[0] = pos.x;
-    out_pos[1] = pos.y;
-    out_pos[2] = pos.z;
+    hp_line_geometry lines[WINCH_MAX_ANCHORS];
+    double payout[WINCH_MAX_ANCHORS];
+    for (int i = 0; i < N; ++i) {
+        lines[i] = line_geometry(wf, i);
+        payout[i] = motor_position_to_relative_payout(wf, i, motor_pos[i]);
+    }
+    const struct winch_forward_snapshot snapshot = {
+        wf, routes, use_checkpoint ? &wf->checkpoint_state : &wf->physics_state
+    };
+    const hp_forward_problem problem = {
+        N, wf->anchor_mode, lines, wf->distances_origin, payout,
+        wf->enabled ? forward_corrections : NULL, &snapshot
+    };
+    const hp_forward_options options = {eta, tol, halley_iters, max_iters, EPSILON};
+    const double origin[3] = {0., 0., 0.};
+    hp_forward_workspace work;
+    hp_forward_result r = hp_forward_solve(&problem, initial_guess ? initial_guess : origin,
+                                           &options, &work);
+    memcpy(out_pos, r.pos, sizeof(r.pos));
     if (out_cost)
-        *out_cost = cost;
+        *out_cost = r.cost;
     if (out_iters)
-        *out_iters = iters;
-    if (!ok || !isfinite(cost) || cost > 10.
-        || !isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z))
-        return 0;
-    return 1;
+        *out_iters = r.iterations;
+    return r.status == HP_FORWARD_CONVERGED && r.cost <= 10.;
 }
 
 int __visible
