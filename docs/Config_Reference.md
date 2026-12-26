@@ -760,9 +760,17 @@ winch_max_force:
 #   The default is 120 for each anchor.
 winch_guy_wire_lengths:
 #   Optional guy wire lengths in millimeters for each anchor.
-#   All line that's not on the spool or suspended between anchor point
-#   and mover point is defined to be "guy wire".
-#   The default is 0 for each anchor.
+#   Enter the free rope between drum and anchor at the drum-side
+#   tension. The default is 0 for each anchor.
+winch_effector_reeving_lengths:
+#   Optional extra free rope between fixtures on the mover, in mm per
+#   parallel path. Enter one nonnegative value per anchor. The default
+#   is 0. Omit the carrying legs and rope wrapped on wheels or drums.
+#   Move any such free length already counted in winch_guy_wire_lengths
+#   out of that value first. This term uses the mean carrying-leg tension.
+winch_structural_compliance:
+#   Optional series compliance in mm/N per anchor (default 0). This adds
+#   extension at the total axis force without changing drum storage.
 winch_home_tension:
 #   Optional tension, in Newtons, in the lines towards each anchor when
 #   the motor positions were zeroed at the origin (G5). Flex compensation

@@ -99,6 +99,13 @@ class WinchFlexHelper:
             if any(not math.isfinite(val) or val < 0. for val in self.initial_storage_tension):
                 raise config.error(
                     "winch_initial_storage_tension must contain finite values >= 0")
+            self.effector_reeving_lengths = list(config.getfloatlist(
+                'winch_effector_reeving_lengths', default_guy_wires,
+                count=self.num))
+            if any(not math.isfinite(val) or val < 0.
+                   for val in self.effector_reeving_lengths):
+                raise config.error(
+                    "winch_effector_reeving_lengths must contain finite values >= 0")
             # Optional L3 series structural compliance per axis in mm/N (default 0.0, never enters S4 spool storage)
             self.structural_compliance = list(config.getfloatlist(
                 'winch_structural_compliance', tuple(0. for _ in range(self.num)),
@@ -110,6 +117,7 @@ class WinchFlexHelper:
             self.min_force = []
             self.max_force = []
             self.guy_wires = []
+            self.effector_reeving_lengths = []
             self.mechanical_advantage = []
             self.lines_per_axis = []
             self.home_tension = []
@@ -146,6 +154,9 @@ class WinchFlexHelper:
             self.ffi_main.new("double[]", self.home_tension))
         self.set_initial_storage_tension(self.initial_storage_tension)
         self.set_structural_compliance(self.structural_compliance)
+        if not self.ffi_lib.winch_flex_set_effector_reeving_lengths(
+                self.ptr, self.ffi_main.new("double[]", self.effector_reeving_lengths)):
+            raise ValueError("Unable to configure effector reeving lengths")
         self.origin_distances = tuple(self.calc_arrays((0., 0., 0.))[0])
         self.set_anchor_mode(self.anchor_mode)
 
@@ -644,6 +655,7 @@ class WinchKinematics:
                 'uncertain': self.flex_helper.is_uncertain(),
                 'initial_storage_tension': list(self.flex_helper.initial_storage_tension),
                 'structural_compliance': list(self.flex_helper.structural_compliance),
+                'effector_reeving_lengths': list(self.flex_helper.effector_reeving_lengths),
                 'axes': axes,
             },
         }

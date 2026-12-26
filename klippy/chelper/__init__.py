@@ -26,7 +26,7 @@ SOURCE_FILES = [
 DEST_LIB = "c_helper.so"
 OTHER_FILES = [
     'list.h', 'serialqueue.h', 'stepcompress.h', 'steppersync.h',
-    'itersolve.h', 'pyhelper.h', 'trapq.h', 'pollreactor.h', 'msgblock.h', 'forward_workspace.h', 'hangprinter_homing.h', 'swivel_pulley.h', 'line_transforms.h', 'sheave_route.h', 'spool_history.h', 'physics_state.h'
+    'itersolve.h', 'pyhelper.h', 'trapq.h', 'pollreactor.h', 'msgblock.h', 'forward_workspace.h', 'hangprinter_homing.h', 'swivel_pulley.h', 'line_transforms.h', 'equilibrium.h', 'axis_prediction.h', 'sheave_route.h', 'spool_history.h', 'physics_state.h'
 ]
 
 defs_stepcompress = """
@@ -174,6 +174,8 @@ defs_kin_winch = """
         const double *initial_storage_tension);
     int winch_flex_set_structural_compliance(struct winch_flex *wf,
         const double *structural_compliance);
+    int winch_flex_set_effector_reeving_lengths(struct winch_flex *wf,
+        const double *lengths);
     void winch_flex_set_spool_params(struct winch_flex *wf, int index,
         double rotation_distance, double steps_per_rotation);
     void winch_flex_calc_arrays(struct winch_flex *wf, double x, double y,

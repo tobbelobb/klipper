@@ -68,7 +68,7 @@ class WinchFlexHelperTests(unittest.TestCase):
                      attachments=None, algorithm='qp', ignore_pretension=False, anchor_mode='none',
                      spool_flattening=0.0, strained_spool_storage=False,
                      home_tension=None, initial_storage_tension=None,
-                     structural_compliance=None):
+                     structural_compliance=None, effector_reeving_lengths=None):
         num = len(anchors)
         if attachments is None:
             attachments = [(0.0, 0.0, 0.0)] * num
@@ -103,6 +103,8 @@ class WinchFlexHelperTests(unittest.TestCase):
             options['winch_home_tension'] = list_str(home_tension)
         if initial_storage_tension is not None:
             options['winch_initial_storage_tension'] = list_str(initial_storage_tension)
+        if effector_reeving_lengths is not None:
+            options['winch_effector_reeving_lengths'] = list_str(effector_reeving_lengths)
         if structural_compliance is not None:
             options['winch_structural_compliance'] = list_str(structural_compliance)
         cfg['printer'] = options
@@ -330,6 +332,36 @@ class WinchFlexHelperTests(unittest.TestCase):
                 strain = reeled_line / (distance * ma + guy)
                 self.assertAlmostEqual(strain * spring, force / (ma * n),
                                        places=9)
+
+    def test_effector_reeving_adds_elastic_length_per_parallel_path(self):
+        lengths = [85.512, 41., 0., 10.]
+        ma, n = [2, 1, 2, 4], [2, 2, 1, 3]
+        force, home, ea = 20., 4., 20000.
+        settings = dict(
+            spring=ea, min_force=[force] * 4, max_force=[force] * 4,
+            mechanical_advantage=ma, lines_per_axis=n, home_tension=[home] * 4)
+        bare = self.build_helper(FOUR_ANCHORS_DEFAULT, **settings)
+        extra = self.build_helper(FOUR_ANCHORS_DEFAULT,
+                                  effector_reeving_lengths=lengths, **settings)
+        self.assertEqual(bare.effector_reeving_lengths, [0.] * 4)
+        self.assertEqual(extra.effector_reeving_lengths, lengths)
+        bare.set_active(True)
+        extra.set_active(True)
+        for pos in ((0., 0., 0.), (300., -200., 50.)):
+            d0, c0 = bare.calc_arrays(pos)
+            d1, c1 = extra.calc_arrays(pos)
+            self.assertEqual(tuple(d1), tuple(d0))
+            for i, length in enumerate(lengths):
+                expected = (home - force) * length / (ea * ma[i]**2 * n[i])
+                self.assertAlmostEqual(c1[i] - c0[i], expected, places=10)
+        before = extra.calc_arrays((0., 0., 0.))
+        for bad in (-1., float('nan'), float('inf')):
+            values = [1., 2., bad, 3.]
+            with self.assertRaises(configfile.error):
+                self.build_helper(FOUR_ANCHORS_DEFAULT, effector_reeving_lengths=values)
+            self.assertFalse(lib.winch_flex_set_effector_reeving_lengths(
+                extra.ptr, ffi.new("double[]", values)))
+            self.assertEqual(extra.calc_arrays((0., 0., 0.)), before)
 
     def test_spool_storage_pays_out_strained_flattened_line(self):
         force, spring, radius = 20.0, 20000.0, 30.0

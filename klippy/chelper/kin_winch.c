@@ -9,7 +9,7 @@
 #include "hangprinter_homing.h"
 #include "swivel_pulley.h"
 #include "line_transforms.h"
-#include "sheave_route.h"
+#include "axis_prediction.h"
 #include <limits.h> // INT_MAX
 #include <math.h>   // sqrt, fabs, fmax, fmin
 #include <stddef.h> // offsetof
@@ -30,7 +30,8 @@
 extern int input_shaper_calc_coord(struct stepper_kinematics *sk,
     struct trapq *tq, struct move *m, double move_time, struct coord *out);
 // Three force rows, plus three moment rows when attachments are configured
-#define WINCH_MAX_ROWS 6
+#define HP_EQ_MAX_AXES WINCH_MAX_ANCHORS
+#include "equilibrium.h"
 #define EPSILON 1e-9
 #define G_ACCEL 9.81
 // LAMBDA is Tikhonov regularization weight in both the Tikhonov and the QP solver.
@@ -65,6 +66,7 @@ struct winch_flex {
     double min_force[WINCH_MAX_ANCHORS];
     double max_force[WINCH_MAX_ANCHORS];
     double guy_wires[WINCH_MAX_ANCHORS];
+    double effector_reeving_lengths[WINCH_MAX_ANCHORS];
     int ignore_gravity;
     int ignore_pretension;
     double distances_origin[WINCH_MAX_ANCHORS];
@@ -228,350 +230,11 @@ build_wrench_matrix(struct winch_flex *wf, const struct coord *pos, double *A)
     if (!build_direction_matrix(wf, pos, A))
         return 0;
     for (int j = 0; j < N; ++j) {
-        double ux = A[0 * N + j], uy = A[1 * N + j], uz = A[2 * N + j];
-        double rx = wf->attachments[j].x * wf->inv_attachment_radius;
-        double ry = wf->attachments[j].y * wf->inv_attachment_radius;
-        double rz = wf->attachments[j].z * wf->inv_attachment_radius;
-        A[3 * N + j] = ry * uz - rz * uy;
-        A[4 * N + j] = rz * ux - rx * uz;
-        A[5 * N + j] = rx * uy - ry * ux;
+        hp_wrench_moment(A, N, j,
+                         wf->attachments[j].x * wf->inv_attachment_radius,
+                         wf->attachments[j].y * wf->inv_attachment_radius,
+                         wf->attachments[j].z * wf->inv_attachment_radius);
     }
-    return 1;
-}
-
-static int chol_decompose_spd(double *G, int k);
-static void chol_solve_spd(const double *L, int k, const double *b, double *x);
-
-// Cholesky factor of A_f A_f^T + lambda I (M x M), where A_f holds the
-// columns of A listed in cols
-static void
-factor_gram(const double *A, int M, int N, const int *cols, int k,
-            double lambda, double *S)
-{
-    for (int r = 0; r < M; ++r) {
-        for (int c = 0; c <= r; ++c) {
-            double acc = r == c ? lambda : 0.;
-            for (int p = 0; p < k; ++p)
-                acc += A[r * N + cols[p]] * A[c * N + cols[p]];
-            S[r * M + c] = acc;
-            S[c * M + r] = acc;
-        }
-    }
-    chol_decompose_spd(S, M);
-}
-
-static void
-solve_min_norm_T(const double *A, int M, int N, const double *Fext,
-                 double lambda, double *T)
-{
-    int cols[WINCH_MAX_ANCHORS] = { 0 };
-    for (int j = 0; j < N; ++j)
-        cols[j] = j;
-    double S[WINCH_MAX_ROWS * WINCH_MAX_ROWS];
-    factor_gram(A, M, N, cols, N, lambda, S);
-    double y[WINCH_MAX_ROWS];
-    chol_solve_spd(S, M, Fext, y);
-    for (int j = 0; j < N; ++j) {
-        double acc = 0.;
-        for (int r = 0; r < M; ++r)
-            acc += A[r * N + j] * y[r];
-        T[j] = acc;
-    }
-}
-
-static void
-build_null_projector(const double *A, int M, int N, double lambda, double *P)
-{
-    int cols[WINCH_MAX_ANCHORS] = { 0 };
-    for (int j = 0; j < N; ++j)
-        cols[j] = j;
-    double S[WINCH_MAX_ROWS * WINCH_MAX_ROWS];
-    factor_gram(A, M, N, cols, N, lambda, S);
-    for (int c = 0; c < N; ++c) {
-        double col[WINCH_MAX_ROWS], B[WINCH_MAX_ROWS];
-        for (int r = 0; r < M; ++r)
-            col[r] = A[r * N + c];
-        chol_solve_spd(S, M, col, B);
-        for (int r = 0; r < N; ++r) {
-            double Mrc = 0.;
-            for (int k = 0; k < M; ++k)
-                Mrc += A[k * N + r] * B[k];
-            P[r * N + c] = (r == c ? 1.0 : 0.0) - Mrc;
-        }
-    }
-}
-
-static void
-project_nullspace(const double *P, int N, const double *v, double *out)
-{
-    for (int r = 0; r < N; ++r) {
-        double acc = 0.;
-        for (int c = 0; c < N; ++c)
-            acc += P[r * N + c] * v[c];
-        out[r] = acc;
-    }
-}
-
-static int
-static_forces_tikhonov(struct winch_flex *wf, const struct coord *pos,
-                       double *forces)
-{
-    int N = wf->num_anchors;
-    int M = has_attachments(wf) ? 6 : 3;
-    double lambda = has_attachments(wf) ? LAMBDA_MOMENTS : LAMBDA;
-    double A[WINCH_MAX_ROWS * WINCH_MAX_ANCHORS];
-    if (!(has_attachments(wf) ? build_wrench_matrix(wf, pos, A)
-          : build_direction_matrix(wf, pos, A)))
-        return 0;
-
-    double Fext[WINCH_MAX_ROWS] = {0., 0., 0., 0., 0., 0.};
-    double T[WINCH_MAX_ANCHORS];
-    memset(T, 0, sizeof(T));
-    if (!wf->ignore_gravity) {
-        Fext[2] = wf->mover_weight * G_ACCEL;
-        // base min-norm solution (regularized pseudoinverse)
-        // Magic number LAMBDA (1e-3) is regulatization strength,
-        // damping the least squares problem.
-        // It gives Thikonov a ~milliforce
-        // leeway to make nicer (no blow up) but less exact solutions
-        solve_min_norm_T(A, M, N, Fext, lambda, T);
-    }
-
-    // Tmin is a soft target in Tikhonov; only zero and Tmax are hard limits.
-    if (!wf->ignore_pretension) {
-        double P[WINCH_MAX_ANCHORS * WINCH_MAX_ANCHORS];
-        build_null_projector(A, M, N, lambda, P);
-        const double tol = 1e-3;
-        // Magic step_damp number that makes gradient descent typically converge within tol fast
-        // Anything within [0.1, 1.5] works
-        const double step_damp = 0.75;
-        const int max_iters = 100;
-        for (int it = 0; it < max_iters; ++it) {
-            double gradient[WINCH_MAX_ANCHORS];
-            for (int i = 0; i < N; ++i) {
-                // Gradient from the target objective: 0.5 * (T - T_target)^2
-                double target_grad = 0.;
-                // If tension is beyond max, pull strongly back into acceptable range
-                if (T[i] > wf->max_force[i])
-                    target_grad += T[i] - wf->max_force[i];
-                // If tenson is below min, pull strongly back into acceptable range
-                if (T[i] < wf->min_force[i])
-                    target_grad += T[i] - wf->min_force[i];
-                // Always pull weakly towards the minvalue
-                target_grad += 0.1 * (T[i] - wf->min_force[i]);
-                gradient[i] = target_grad;
-            }
-            double d[WINCH_MAX_ANCHORS];
-            project_nullspace(P, N, gradient, d);
-            double norm_sq = 0.;
-            for (int i = 0; i < N; ++i)
-                norm_sq += d[i] * d[i];
-            if (norm_sq < tol * tol) {
-                break;
-            }
-            for (int i = 0; i < N; ++i)
-                T[i] -= step_damp * d[i];
-        }
-
-    }
-    // Ignoring pretension still respects physical tension limits.
-    for (int i = 0; i < N; ++i) {
-        if (wf->min_force[i] >= 0. && T[i] < 0.) T[i] = 0.;
-        if (T[i] > wf->max_force[i]) T[i] = wf->max_force[i];
-    }
-
-    for (int i = 0; i < N; ++i) {
-        forces[i] = T[i];
-    }
-    for (int i = N; i < WINCH_MAX_ANCHORS; ++i)
-        forces[i] = 0.;
-    return 1;
-}
-
-
-// ---- Cholesky solver for small SPD systems (k x k), row-major in/out -------
-static int
-chol_decompose_spd(double *G, int k)
-{
-    const double eps = 1e-12;
-    for (int i = 0; i < k; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            double s = G[i * k + j];
-            for (int p = 0; p < j; ++p)
-                s -= G[i * k + p] * G[j * k + p];
-            if (i == j) {
-                if (s <= eps)
-                    s = eps;
-                G[i * k + j] = sqrt(s);
-            } else {
-                G[i * k + j] = s / G[j * k + j];
-            }
-        }
-        for (int j = i + 1; j < k; ++j)
-            G[i * k + j] = 0.;
-    }
-    return 1;
-}
-
-static void
-chol_solve_spd(const double *L, int k, const double *b, double *x)
-{
-    double y[WINCH_MAX_ANCHORS] = { 0.0 };
-    // Solve L y = b
-    for (int i = 0; i < k; ++i) {
-        double s = b[i];
-        for (int p = 0; p < i; ++p)
-            s -= L[i * k + p] * y[p];
-        y[i] = s / L[i * k + i];
-    }
-    for (int i = 0; i < k; ++i)
-        x[i] = 0.;
-    // Solve L^T x = y
-    for (int i = k - 1; i >= 0; --i) {
-        double s = y[i];
-        for (int p = i + 1; p < k; ++p)
-            s -= L[p * k + i] * x[p];
-        x[i] = s / L[i * k + i];
-    }
-}
-
-// Smallest tensions within [L, U] that balance the force and optional moment
-// equations A T = F. Minimizes |A T - F|^2 + lambda |T|^2 for a small lambda
-// with an active-set method. Every solve is of the M x M system
-// A_f A_f^T + lambda I over the free tensions, which stays well conditioned
-// however small lambda is, and the bound multipliers T_i - a_i^T y are in
-// Newton, so tol is too.
-static void
-solve_box_min_norm(const double *A, int M, int N, const double *Fext,
-                   double lambda, const double *Lbounds,
-                   const double *Ubounds, int max_iters, double tol,
-                   double *t)
-{
-    int is_free[WINCH_MAX_ANCHORS];
-    int cols[WINCH_MAX_ANCHORS] = { 0 };
-    double S[WINCH_MAX_ROWS * WINCH_MAX_ROWS];
-    double r[WINCH_MAX_ROWS], y[WINCH_MAX_ROWS];
-
-    // Start from the unbounded solution, clamped into the bounds
-    for (int i = 0; i < N; ++i)
-        cols[i] = i;
-    factor_gram(A, M, N, cols, N, lambda, S);
-    chol_solve_spd(S, M, Fext, y);
-    for (int i = 0; i < N; ++i) {
-        t[i] = 0.;
-        for (int row = 0; row < M; ++row)
-            t[i] += A[row * N + i] * y[row];
-        is_free[i] = t[i] > Lbounds[i] && t[i] < Ubounds[i];
-        if (t[i] <= Lbounds[i])
-            t[i] = Lbounds[i];
-        else if (t[i] >= Ubounds[i])
-            t[i] = Ubounds[i];
-    }
-
-    int released = -1;
-    for (int it = 0; it < max_iters; ++it) {
-        int k = 0;
-        for (int i = 0; i < N; ++i)
-            if (is_free[i])
-                cols[k++] = i;
-        for (int row = 0; row < M; ++row) {
-            r[row] = Fext[row];
-            for (int i = 0; i < N; ++i)
-                if (!is_free[i])
-                    r[row] -= A[row * N + i] * t[i];
-        }
-        factor_gram(A, M, N, cols, k, lambda, S);
-        chol_solve_spd(S, M, r, y);
-
-        // Move the free tensions towards their optimum, stopping at the
-        // first bound that gets in the way
-        double alpha = 1.;
-        int blocking = -1;
-        double blocking_bound = 0.;
-        double step[WINCH_MAX_ANCHORS];
-        for (int p = 0; p < k; ++p) {
-            int i = cols[p];
-            double target = 0.;
-            for (int row = 0; row < M; ++row)
-                target += A[row * N + i] * y[row];
-            step[p] = target - t[i];
-            double bound = step[p] > 0. ? Ubounds[i] : Lbounds[i];
-            if (step[p] != 0. && (bound - t[i]) / step[p] < alpha) {
-                alpha = (bound - t[i]) / step[p];
-                blocking = i;
-                blocking_bound = bound;
-            }
-        }
-        if (alpha < 0.)
-            alpha = 0.;
-        for (int p = 0; p < k; ++p)
-            t[cols[p]] += alpha * step[p];
-        if (blocking >= 0) {
-            t[blocking] = blocking_bound;
-            is_free[blocking] = 0;
-            continue;
-        }
-
-        // The free tensions are optimal. Release the bound tension that
-        // most wants to move into its range, if any.
-        double worst = tol;
-        released = -1;
-        for (int i = 0; i < N; ++i) {
-            if (is_free[i] || Ubounds[i] <= Lbounds[i])
-                continue;
-            double mu = t[i];
-            for (int row = 0; row < M; ++row)
-                mu -= A[row * N + i] * y[row];
-            double want = t[i] <= Lbounds[i] ? -mu : mu;
-            if (want > worst) {
-                worst = want;
-                released = i;
-            }
-        }
-        if (released < 0)
-            break;
-        is_free[released] = 1;
-    }
-}
-
-static int
-static_forces_qp(struct winch_flex *wf, const struct coord *pos,
-                 double *forces)
-{
-    int N = wf->num_anchors;
-
-    double A[WINCH_MAX_ROWS * WINCH_MAX_ANCHORS];
-    if (!(has_attachments(wf) ? build_wrench_matrix(wf, pos, A)
-          : build_direction_matrix(wf, pos, A)))
-        return 0;
-
-    double Fext[WINCH_MAX_ROWS] = {0., 0., 0., 0., 0., 0.};
-    if (!wf->ignore_gravity)
-        Fext[2] = wf->mover_weight * G_ACCEL;
-
-    double Lbounds[WINCH_MAX_ANCHORS] = { 0. };
-    double Ubounds[WINCH_MAX_ANCHORS] = { 0. };
-    for (int i = 0; i < N; ++i) {
-        double li = wf->ignore_pretension ? 0. : wf->min_force[i];
-        double ui = wf->max_force[i];
-        if (ui < li)
-            ui = li;
-        Lbounds[i] = li;
-        Ubounds[i] = ui;
-    }
-
-    // Solve convex QP
-    const int max_iters = 100;
-    const double tol = 1e-3;
-    double T[WINCH_MAX_ANCHORS];
-    solve_box_min_norm(A, has_attachments(wf) ? 6 : 3, N, Fext,
-                       has_attachments(wf) ? LAMBDA_MOMENTS : LAMBDA,
-                       Lbounds, Ubounds, max_iters, tol, T);
-
-    for (int i = 0; i < N; ++i)
-        forces[i] = T[i];
-    for (int i = N; i < WINCH_MAX_ANCHORS; ++i)
-        forces[i] = 0.;
     return 1;
 }
 
@@ -579,17 +242,38 @@ static int
 compute_static_forces(struct winch_flex *wf, const struct coord *pos,
                       double *forces, int algo)
 {
-    int ok = 0;
+    const int n = wf->num_anchors, moments = has_attachments(wf);
+    double matrix[HP_EQ_MAX_ROWS * WINCH_MAX_ANCHORS];
+    memset(forces, 0, sizeof(double) * n);
+    if (!(moments ? build_wrench_matrix(wf, pos, matrix)
+          : build_direction_matrix(wf, pos, matrix)))
+        return 0;
+    double load[HP_EQ_MAX_ROWS] = {0.};
+    if (!wf->ignore_gravity)
+        load[2] = wf->mover_weight * G_ACCEL;
+    const hp_force_problem problem = {
+        moments ? 6 : 3, n, matrix, load,
+        moments ? LAMBDA_MOMENTS : LAMBDA, 1e-3, 100
+    };
+    const hp_force_limits limits = {
+        wf->min_force, wf->max_force, wf->ignore_pretension
+    };
+    hp_force_result result;
     if (algo == WINCH_FORCE_ALGO_QP) {
-        ok = static_forces_qp(wf, pos, forces);
+        hp_box_workspace work;
+        result = hp_solve_bounded_tensions(&problem, &limits, &work, forces);
     } else if (algo == WINCH_FORCE_ALGO_TIKHONOV) {
-        ok = static_forces_tikhonov(wf, pos, forces);
+        hp_soft_workspace work;
+        result = hp_solve_soft_forces(&problem, &limits,
+            HP_FORCE_SIGNED_IF_NEGATIVE_TARGET, 0.75, &work, forces);
+    } else {
+        return 0;
     }
-    if (ok) {
-        return 1;
-    }
-    memset(forces, 0, sizeof(double) * wf->num_anchors);
-    return 0;
+    if (result == HP_FORCE_INVALID)
+        return 0;
+    for (int i = n; i < WINCH_MAX_ANCHORS; ++i)
+        forces[i] = 0.;
+    return 1;
 }
 
 static int
@@ -639,20 +323,43 @@ axis_omr(const struct winch_flex *wf, int idx, double tension_n, int is_strand)
         wf->spool_flattening, wf->strained_spool_storage, wf->spring_constant);
 }
 
-static double
-axis_strand_tension(const struct winch_flex *wf, const double forces[],
-                    const hp_sheave_route *routes, int i, double *unrouted_out)
+static hp_span_model
+span_model(const struct winch_flex *wf, int i)
 {
-    double ma = wf->mechanical_advantage[i] > 0 ? (double)wf->mechanical_advantage[i] : 1.;
-    double lines = wf->lines_per_axis[i] > 0 ? (double)wf->lines_per_axis[i] : 1.;
-    double tension = forces[i] / (ma * lines);
-    if (unrouted_out)
-        *unrouted_out = tension;
-    if (routes && routes[i].count) {
-        hp_sheave_route r = routes[i];
-        tension = hp_proximal_tension(forces[i] / lines, r.carrying_before, r.contacts, r.count);
-    }
-    return tension;
+    return (hp_span_model) {
+        wf->mechanical_advantage[i] > 0 ? wf->mechanical_advantage[i] : 1.,
+        wf->lines_per_axis[i] > 0 ? wf->lines_per_axis[i] : 1.,
+        wf->guy_wires[i], wf->effector_reeving_lengths[i], wf->spring_constant,
+        wf->structural_compliance[i], EPSILON
+    };
+}
+
+static double
+line_stretch(const struct winch_flex *wf, int i, double length, double force)
+{
+    hp_span_model span = span_model(wf, i);
+    return hp_span_at_distance(&span, length, force);
+}
+
+static double
+axis_correction(const struct winch_flex *wf, int axis, double distance,
+                double force, const hp_sheave_route *route,
+                const hp_spool_axis_state *spool, double *rest, double *omr)
+{
+    hp_span_model span = span_model(wf, axis);
+    hp_winding_model winding = {
+        wf->spool_radius[axis], wf->spool_flattening, wf->strained_spool_storage,
+        is_spool_history_tracked(wf)
+    };
+    hp_axis_prediction result;
+    int valid = hp_predict_axis(&span, &winding, distance, force,
+        wf->distances_origin[axis], wf->home_flex[axis], route, spool, &result);
+    if (rest)
+        *rest = result.rest_payout_mm;
+    if (omr)
+        *omr = result.winding_omr;
+    // Keep the span correction when the winding preview is unavailable.
+    return valid ? result.correction_mm : result.span_correction_mm;
 }
 
 static void
@@ -685,7 +392,9 @@ evaluate_payout_with_state(struct winch_flex *wf, double x, double y, double z,
                 rest_out[i] = hp_relative_payout(distances[i], wf->distances_origin[i], 0.);
             if (omr_out) {
                 if (hist_tracked) {
-                    double tension = axis_strand_tension(wf, forces, routes, i, NULL);
+                    hp_span_model span = span_model(wf, i);
+                    double tension = hp_strand_at_drum(
+                        &span, forces[i], routes ? &routes[i] : NULL);
                     omr_out[i] = axis_omr(wf, i, tension, 1);
                 } else {
                     omr_out[i] = st->spool[i].omr_init;
@@ -708,35 +417,9 @@ evaluate_payout_with_state(struct winch_flex *wf, double x, double y, double z,
                 omr_out[i] = st->spool[i].omr_init;
             continue;
         }
-        double spring_length = distances[i]*wf->mechanical_advantage[i] + wf->guy_wires[i];
-        if (spring_length < EPSILON)
-            spring_length = EPSILON;
-        double spring_k = (wf->spring_constant > 0.) ? (wf->spring_constant / spring_length) : 0.;
-        double ma = wf->mechanical_advantage[i];
-        if (ma <= 0.)
-            ma = 1.;
-        // Convert per-line stretch (L1) plus series structural compliance (L3) to effector distance;
-        // steps/mm includes MA. Structural compliance never enters S4 spool storage (axis_omr).
-        double flex_span = wf->home_flex[i] - hp_total_span_extension(
-            forces[i], spring_k, ma, wf->lines_per_axis[i], wf->structural_compliance[i]);
-        double unrouted_t = 0.;
-        double tension = axis_strand_tension(wf, forces, routes, i, &unrouted_t);
-        if (routes && routes[i].count && wf->spring_constant > 0.) {
-            flex_span -= (tension - unrouted_t) * wf->guy_wires[i] / (wf->spring_constant * ma);
-        }
-        double rest_payout = hp_relative_payout(distances[i], wf->distances_origin[i], flex_span);
-        double omr_now = axis_omr(wf, i, tension, 1);
-        if (rest_out)
-            rest_out[i] = rest_payout;
-        if (omr_out)
-            omr_out[i] = omr_now;
-        if (spool_comp) {
-            double enc_payout = hp_spool_preview_enc(&st->spool[i], rest_payout, omr_now);
-            flex[i] = isfinite(enc_payout)
-                ? (flex_span + (enc_payout - rest_payout)) : flex_span;
-        } else {
-            flex[i] = flex_span;
-        }
+        flex[i] = axis_correction(wf, i, distances[i], forces[i],
+            routes ? &routes[i] : NULL, spool_comp ? &st->spool[i] : NULL,
+            rest_out ? &rest_out[i] : NULL, omr_out ? &omr_out[i] : NULL);
     }
 }
 
@@ -760,24 +443,8 @@ evaluate_single_axis_with_spool(struct winch_flex *wf, int axis,
     double forces[WINCH_MAX_ANCHORS];
     memset(forces, 0, sizeof(forces));
     compute_static_forces(wf, &pos, forces, wf->flex_compensation_algorithm);
-    double ma = wf->mechanical_advantage[axis];
-    if (ma <= 0.)
-        ma = 1.;
-    double spring_length = d_axis * ma + wf->guy_wires[axis];
-    if (spring_length < EPSILON)
-        spring_length = EPSILON;
-    double spring_k = (wf->spring_constant > 0.) ? (wf->spring_constant / spring_length) : 0.;
-    double flex_span = wf->home_flex[axis] - hp_total_span_extension(
-        forces[axis], spring_k, ma, wf->lines_per_axis[axis], wf->structural_compliance[axis]);
-    if (is_spool_history_compensated(wf) && spool_axis) {
-        double rest_payout = hp_relative_payout(d_axis, wf->distances_origin[axis], flex_span);
-        double omr_now = axis_omr(wf, axis, forces[axis], 0);
-        double enc_payout = hp_spool_preview_enc(spool_axis, rest_payout, omr_now);
-        *flex_out = isfinite(enc_payout)
-            ? (flex_span + (enc_payout - rest_payout)) : flex_span;
-    } else {
-        *flex_out = flex_span;
-    }
+    *flex_out = axis_correction(wf, axis, d_axis, forces[axis], NULL,
+        is_spool_history_compensated(wf) ? spool_axis : NULL, NULL, NULL);
 }
 
 static void
@@ -1337,12 +1004,8 @@ recalc_origin_geometry(struct winch_flex *wf)
     struct coord origin = {0., 0., 0.}, exit;
     for (int i = 0; i < num; ++i) {
         wf->distances_origin[i] = line_length(wf, i, &origin, &exit);
-        double ma = wf->mechanical_advantage[i] > 0 ? wf->mechanical_advantage[i] : 1.;
-        double spring_length = wf->distances_origin[i] * ma + wf->guy_wires[i];
-        double spring_k = (wf->spring_constant > 0.)
-            ? (wf->spring_constant / (spring_length > EPSILON ? spring_length : EPSILON)) : 0.;
-        wf->home_flex[i] = hp_total_span_extension(
-            wf->home_tension[i], spring_k, ma, wf->lines_per_axis[i], wf->structural_compliance[i]);
+        wf->home_flex[i] = line_stretch(wf, i, wf->distances_origin[i],
+                                        wf->home_tension[i]);
     }
 }
 
@@ -1956,24 +1619,33 @@ winch_flex_set_initial_storage_tension(struct winch_flex *wf,
     return 1;
 }
 
+// Span settings affect the home stretch. Preserve all executed and
+// queued winding history, including its initial density and uncertainty.
+static int
+set_span_values(struct winch_flex *wf, double *destination, const double *values)
+{
+    for (int i = 0; i < wf->num_anchors; ++i) {
+        if (values && (!isfinite(values[i]) || values[i] < 0.))
+            return 0;
+    }
+    for (int i = 0; i < wf->num_anchors; ++i)
+        destination[i] = values ? values[i] : 0.;
+    recalc_origin_geometry(wf);
+    return 1;
+}
+
 int __visible
 winch_flex_set_structural_compliance(struct winch_flex *wf,
                                      const double *structural_compliance)
 {
-    if (!wf)
-        return 0;
-    if (wf->num_anchors <= 0)
-        return 1;
-    for (int i = 0; i < wf->num_anchors; ++i) {
-        double val = structural_compliance ? structural_compliance[i] : 0.;
-        if (!isfinite(val) || val < 0.)
-            return 0;
-    }
-    for (int i = 0; i < wf->num_anchors; ++i)
-        wf->structural_compliance[i] = structural_compliance ? structural_compliance[i] : 0.;
-    /* L3 structural compliance affects span flex / home_flex only; never wipe or invalidate S5/S6 storage. */
-    recalc_origin_geometry(wf);
-    return 1;
+    return wf && set_span_values(wf, wf->structural_compliance, structural_compliance);
+}
+
+int __visible
+winch_flex_set_effector_reeving_lengths(struct winch_flex *wf,
+                                        const double *lengths)
+{
+    return wf && set_span_values(wf, wf->effector_reeving_lengths, lengths);
 }
 
 static void
@@ -2118,6 +1790,7 @@ winch_flex_configure(struct winch_flex *wf,
         wf->lines_per_axis[i] = lines_per_axis ? lines_per_axis[i] : 1;
         wf->initial_storage_tension[i] = 0.;
         wf->structural_compliance[i] = 0.;
+        wf->effector_reeving_lengths[i] = 0.;
         set_default_spool_params(wf, i);
     }
     for (int i = num_anchors; i < WINCH_MAX_ANCHORS; ++i) {
@@ -2132,6 +1805,7 @@ winch_flex_configure(struct winch_flex *wf,
         wf->home_tension[i] = 0.;
         wf->initial_storage_tension[i] = 0.;
         wf->structural_compliance[i] = 0.;
+        wf->effector_reeving_lengths[i] = 0.;
         set_default_spool_params(wf, i);
     }
     if (wf->flex_compensation_algorithm < WINCH_FORCE_ALGO_TIKHONOV
@@ -2236,17 +1910,6 @@ struct winch_homing {
     double mm_per_turn[HPH_MAX_LINES];  // effector mm per motor turn
     double start_turns[HPH_MAX_LINES];
 };
-
-static double
-line_stretch(const struct winch_flex *wf, int i, double length, double force)
-{
-    double ma = wf->mechanical_advantage[i] > 0 ? wf->mechanical_advantage[i] : 1.;
-    double spring_length = length * ma + wf->guy_wires[i];
-    double spring_k = wf->spring_constant > 0.
-        ? wf->spring_constant / fmax(spring_length, EPSILON) : 0.;
-    return hp_total_span_extension(force, spring_k, ma, wf->lines_per_axis[i],
-                                   wf->structural_compliance[i]);
-}
 
 static void
 homing_lengths(const void *ctx, const float pos[3], float length[])
